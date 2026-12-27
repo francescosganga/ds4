@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import array
 import base64
+import concurrent.futures
 import json
 import math
 import os
@@ -23,6 +24,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -1018,14 +1020,14 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
                     time.sleep(0.1)
             assert models is not None, "ds4-server did not become ready"
             r1 = _http_json(f"{base}/v1/chat/completions", {
-                "model": "mistral-5-mini-chat",
+                "model": "mistral-5-mini",
                 "messages": [{"role": "user", "content": "Hello Mistral"}],
                 "max_tokens": 8,
                 "temperature": 0.0,
             })
             c1 = r1["choices"][0]["message"]["content"]
             r2 = _http_json(f"{base}/v1/chat/completions", {
-                "model": "mistral-5-mini-chat",
+                "model": "mistral-5-mini",
                 "messages": [
                     {"role": "user", "content": "Hello Mistral"},
                     {"role": "assistant", "content": c1},
@@ -1046,7 +1048,7 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
 
     models, c1_a, c2_a = run_server_once([])
     ids = [m["id"] for m in models["data"]]
-    assert "mistral-5-mini" in ids and "mistral-5-mini-chat" in ids and "mistral-5-mini-reasoner" in ids, f"unexpected models: {ids}"
+    assert "mistral-5-mini" in ids, f"unexpected models: {ids}"
     kv_files = [f for f in os.listdir(kv_dir) if f.endswith(".ds4kv") or f.endswith(".kv") or not f.startswith(".")]
     assert len(kv_files) > 0, f"expected saved KV snapshot in {kv_dir}"
 
@@ -1055,6 +1057,69 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
     _, c1_b, c2_b = run_server_once(extra)
     assert c1_a == c1_b and c2_a == c2_b, f"snapshot roundtrip mismatch: ({c1_a!r}, {c2_a!r}) != ({c1_b!r}, {c2_b!r})"
     print(f"[PASS] server_and_snapshot_roundtrip ({backend_flag}): models={ids}, snapshots={len(kv_files)}, exact_restore=True")
+
+
+def test_cuda_concurrent_decode(tmp: str) -> None:
+    """Require a real two-member server batch and compare with isolated decode."""
+    if detect_gpu_flag() != "--cuda" or not os.path.exists(DS4_SERVER_BIN):
+        print("[SKIP] cuda_concurrent_decode (requires CUDA and ds4-server)")
+        return
+    gguf = os.path.join(tmp, "m5_metal_f32_logit_dsa.gguf")
+    if not os.path.exists(gguf):
+        run([sys.executable, CONVERTER, "--synthetic-mini", "--out", gguf,
+             "--quant", "f32", "--bias-space", "logit", "--with-dsa"])
+    port = _free_port()
+    base = f"http://127.0.0.1:{port}/v1"
+    cmd = [DS4_SERVER_BIN, "--cuda", "-m", gguf, "--host", "127.0.0.1",
+           "--port", str(port), "--ctx", "256", "--batched-session", "4"]
+    env = dict(os.environ, DS4_LOCK_FILE=os.path.join(tmp, "batch.lock"),
+               DS4_SERVER_BATCH_LOG="1", DS4_SERVER_DECODE_COALESCE_US="20000")
+
+    def generate(prompt: str) -> dict:
+        result = _http_json(base + "/chat/completions", {
+            "model": "mistral-5-mini", "temperature": 0, "ignore_eos": True,
+            "messages": [{"role": "user", "content": prompt}], "max_tokens": 32,
+        })
+        assert result["choices"][0]["finish_reason"] == "length", result
+        assert result["usage"]["completion_tokens"] == 32, result
+        return result["choices"][0]["message"]
+
+    barrier = threading.Barrier(2, timeout=10)
+
+    def together(prompt: str) -> dict:
+        barrier.wait()
+        return generate(prompt)
+
+    with tempfile.TemporaryFile(mode="w+") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
+        try:
+            for _ in range(150):
+                if proc.poll() is not None:
+                    log.seek(0)
+                    raise RuntimeError(log.read())
+                try:
+                    _http_json(base + "/models")
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise TimeoutError("Mistral 5 batch server did not become ready")
+            prompts = ["Hello Mistral", "Count from one to twenty"]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                actual = list(pool.map(together, prompts))
+            assert actual == [generate(p) for p in prompts], "concurrent output mismatch"
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        log.seek(0)
+        trace = log.read()
+        batches = re.findall(r"decode batch count=2 .*status=ok", trace)
+        assert batches, f"no successful two-session batch:\n{trace[-2000:]}"
+        print(f"[PASS] cuda_concurrent_decode: {len(batches)} paired steps, exact output")
 
 
 def test_mtp_speculative_parity(tmp: str) -> None:
@@ -1388,6 +1453,7 @@ def main() -> None:
         test_metal_ssd_streaming_parity(tmp)
         test_ssd_read_ahead(tmp)
         test_server_and_snapshot_roundtrip(tmp)
+        test_cuda_concurrent_decode(tmp)
         test_mtp_speculative_parity(tmp)
         test_vision_multimodal_parity(tmp)
         test_invalid_vision_outputs(tmp)

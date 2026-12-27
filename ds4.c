@@ -94473,10 +94473,11 @@ static int ds4_sessions_eval_batch_cuda(ds4_decode_item *items, int count,
     if (ds4_session_is_ds41(first) && ds41_sessions_batch_supported(items, count, e))
         return ds4_sessions_eval_batch_native(items, count, e, NULL, NULL, err, errlen);
 #endif
+    /* Mistral 5 owns m5_graph instead of graph. Use the ordered fallback. */
     if (e->backend == DS4_BACKEND_CUDA &&
         !e->tp.active &&
         !ds4_session_is_glm(first) && !ds4_session_is_ds41(first) &&
-        !ds4_session_is_qwen4(first) &&
+        !ds4_session_is_qwen4(first) && !ds4_model_is_mistral5() &&
         e->support_kind == DS4_SUPPORT_NONE) {
         bool ok = ds4_gpu_begin_commands() != 0;
         for (int i = 0; ok && i < count; i++) {
@@ -94607,7 +94608,7 @@ static int ds4_sessions_eval_batch_with_prefill_cuda(
         e->backend == DS4_BACKEND_CUDA &&
         !e->tp.active &&
         !ds4_session_is_glm(prefill_session) && !ds4_session_is_ds41(prefill_session) &&
-        !ds4_session_is_qwen4(prefill_session) &&
+        !ds4_session_is_qwen4(prefill_session) && !ds4_model_is_mistral5() &&
         e->support_kind == DS4_SUPPORT_NONE &&
         metal_graph_mixed_prefill_decode_supported(
                 prefill_session, prefill_prompt, start, prefill_rows,
