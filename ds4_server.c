@@ -10384,6 +10384,7 @@ struct server {
     pthread_cond_t model_cv;
     bool model_busy;
     bool qwen4_batch_mtp;
+    bool mistral5_single_mtp;
     bool model_stopping;
     int decode_pending;
     int active_generations;
@@ -13699,6 +13700,19 @@ static void *decode_worker_main(void *arg) {
     return NULL;
 }
 
+/* Check ownership at each cycle boundary. Unlike active_generations, busy
+ * also covers assigned jobs and prefill. A new arrival can wait for the
+ * current cycle under inference_mu, but never for the whole generation. */
+static bool server_only_busy_slot(server *s, const server_slot *slot) {
+    pthread_mutex_lock(&s->mu);
+    bool alone = slot->busy;
+    for (int i = 0; alone && i < s->slot_count; i++) {
+        if (&s->slots[i] != slot && s->slots[i].busy) alone = false;
+    }
+    pthread_mutex_unlock(&s->mu);
+    return alone;
+}
+
 /* Execute one request on the worker-owned session.
  *
  * Clients resend full prompts as text.  The worker first tries the old exact
@@ -14295,10 +14309,17 @@ decode_again:
         int toks[17];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
-        if (!s->batched_mode &&
+        if ((!s->batched_mode || (s->mistral5_single_mtp && server_only_busy_slot(s, slot))) &&
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)
         {
+            if (s->batched_mode) {
+                pthread_mutex_lock(&s->inference_mu);
+                if (g_stop_requested || job_cancelled(j)) {
+                    pthread_mutex_unlock(&s->inference_mu);
+                    break;
+                }
+            }
             if (j->req.ignore_eos) {
                 ntok = ds4_session_eval_speculative_argmax_ignoring_eos(
                     slot->session, token, max_tokens - completion,
@@ -14312,6 +14333,7 @@ decode_again:
                     toks, (int)(sizeof(toks) / sizeof(toks[0])),
                     err, sizeof(err));
             }
+            if (s->batched_mode) pthread_mutex_unlock(&s->inference_mu);
             if (ntok < 0) {
                 finish = "error";
                 break;
@@ -16291,6 +16313,11 @@ int main(int argc, char **argv) {
     s.batched_mode = cfg.batched_sessions > 0;
     s.qwen4_batch_mtp = cfg.engine.backend == DS4_BACKEND_METAL &&
                        ds4_engine_is_qwen4(engine) && ds4_engine_mtp_draft_tokens(engine) > 1;
+    /* ROCm shares the CUDA backend identifier. */
+    s.mistral5_single_mtp = s.batched_mode &&
+                            (cfg.engine.backend == DS4_BACKEND_CUDA || cfg.engine.backend == DS4_BACKEND_METAL) &&
+                            ds4_engine_is_mistral5(engine) && ds4_engine_mtp_draft_tokens(engine) > 1 &&
+                            getenv("DS4_MTP_SPEC_DISABLE") == NULL;
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
     s.last_prefill_slot = slot_count - 1;
     s.default_tokens = cfg.default_tokens;
@@ -16346,7 +16373,10 @@ int main(int argc, char **argv) {
                    server_prefill_quantum_for(&s, false),
                    server_prefill_quantum_for(&s, true),
                    server_decode_coalesce_us());
-        if (ds4_engine_mtp_draft_tokens(engine) > 1 && !s.qwen4_batch_mtp) {
+        if (s.mistral5_single_mtp) {
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: Mistral 5 MTP available while only one request is active");
+        } else if (ds4_engine_mtp_draft_tokens(engine) > 1 && !s.qwen4_batch_mtp) {
             server_log(DS4_LOG_DEFAULT,
                        "ds4-server: MTP speculative decoding is disabled while native session batching is active");
         }
@@ -16497,6 +16527,21 @@ static void test_server_bind_slot(server *s, server_slot *slot) {
     slot->id = 0;
     s->slots = slot;
     s->slot_count = 1;
+}
+
+static void test_single_busy_slot(void) {
+    server_slot slots[4] = {0};
+    server s = {.slots = slots, .slot_count = 4};
+    pthread_mutex_init(&s.mu, NULL);
+    TEST_ASSERT(!server_only_busy_slot(&s, &slots[2]));
+    slots[2].busy = true;
+    TEST_ASSERT(server_only_busy_slot(&s, &slots[2]));
+    slots[0].busy = true; /* Assigned or prefilling, not yet decoding. */
+    TEST_ASSERT(!server_only_busy_slot(&s, &slots[2]));
+    TEST_ASSERT(!server_only_busy_slot(&s, &slots[0]));
+    slots[0].busy = false;
+    TEST_ASSERT(server_only_busy_slot(&s, &slots[2]));
+    pthread_mutex_destroy(&s.mu);
 }
 
 static void test_batched_prefill_round_robin(void) {
@@ -23626,6 +23671,7 @@ static void ds4_server_unit_tests_run(void) {
     test_anthropic_tool_image_output();
     test_responses_tool_image_output();
     test_server_image_embedding_cache();
+    test_single_busy_slot();
     test_batched_prefill_round_robin();
     test_mixed_prefill_quantum_option();
     test_multimodal_prefill_resume_frontier();

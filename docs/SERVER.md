@@ -98,11 +98,18 @@ use the ordered fallback.
 Long prefills yield to active decoders in bounded intervals, normally 128
 tokens. `--mixed-prefill-quantum N` changes that interval for testing. While
 nothing is decoding, a V4.1 slot prefills in the engine's own chunk.
-Session-batched serving uses ordinary target decoding, except Qwen3.8 on
-Metal, where `--mtp` also batches speculative decoding with resident weights
-and uses ordered speculative cycles with SSD expert streaming. Its
+On Metal, Qwen3.8 with `--mtp` batches speculative decoding with resident
+weights and uses ordered speculative cycles with SSD expert streaming. Its
 `--mtp-exact-sampling` mode uses ordinary batches for nonzero-temperature
-requests. Other models do not use MTP/DSpark while session batching is active.
+requests.
+
+On CUDA, Metal and ROCm, Mistral 5 with an embedded predictor can use
+`--batched-session 4 --mtp` to keep four sessions resident and speculate
+while only one slot is busy.
+Once another request is assigned, even during prefill, subsequent steps use
+ordinary decoding until only one busy slot remains.
+
+Other models do not use MTP/DSpark while session batching is active.
 For the eight-L40S example, see [CUDA GPUs](CUDA_MULTI_GPU.md#serve-multiple-users).
 
 ## Images
